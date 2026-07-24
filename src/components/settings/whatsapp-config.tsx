@@ -204,6 +204,10 @@ export function WhatsAppConfig() {
     if (loadedAccountIdRef.current === accountId) return;
     loadedAccountIdRef.current = accountId;
     fetchConfig(accountId);
+    // Depending on `user?.id` (not `user`) is deliberate — same
+    // reasoning as settings-overview.tsx: `user` is a new object
+    // reference on every auth-context render.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [authLoading, profileLoading, user?.id, accountId, fetchConfig]);
 
   async function handleSave() {

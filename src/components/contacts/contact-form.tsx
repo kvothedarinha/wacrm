@@ -80,6 +80,14 @@ export function ContactForm({
       setDupMatch(null);
       fetchTags();
     }
+    // `contactTags`/`fetchTags` are intentionally excluded — they're
+    // read for their value *at the moment the dialog opens* (`open`
+    // or `contact` changing). The parent re-renders `contactTags`
+    // with a new array reference on every data refresh (e.g. a
+    // realtime tag update), and adding it here would reset
+    // in-progress edits out from under the user while the dialog is
+    // still open.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, contact]);
 
   // Look up an existing contact with this number (new contacts only).
