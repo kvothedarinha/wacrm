@@ -139,6 +139,11 @@ export function SettingsOverview({
     return () => {
       cancelled = true;
     };
+    // Depending on `user?.id` (not `user`) is deliberate — `user` gets
+    // a new object reference on every auth-context render, which
+    // would refire this effect (and its network calls) far more often
+    // than the account actually changes.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [user?.id, accountId, canManageMembers]);
 
   const displayName = profile?.full_name || profile?.email || t('yourAccount');
