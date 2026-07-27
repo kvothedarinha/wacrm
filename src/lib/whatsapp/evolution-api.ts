@@ -201,3 +201,47 @@ export async function sendEvolutionMedia(
   const data = await response.json();
   return { messageId: extractMessageId(data) };
 }
+
+export interface EvolutionProbeResult {
+  ok: boolean;
+  /** Evolution's raw instance state ('open', 'connecting', 'close', …)
+   *  when the request succeeded. Absent on a network/HTTP failure. */
+  state?: string;
+  /** Set only on a network/HTTP failure — `state` is the reason when
+   *  the request succeeded but the phone isn't linked. */
+  error?: string;
+}
+
+/**
+ * Probe an Evolution instance's connection state.
+ * GET {apiUrl}/instance/connectionState/{instance} → { instance: { state } }.
+ * `state === 'open'` means the phone is linked and messages will flow;
+ * 'connecting' means the instance is waiting on a QR-code scan.
+ * Any network/API failure reports `ok: false` with a reason string —
+ * callers should still let the save go through so the user can fix the
+ * URL/instance and retry without re-entering the apikey.
+ */
+export async function probeEvolutionInstance(
+  apiUrl: string,
+  instanceName: string,
+  apiKey: string
+): Promise<EvolutionProbeResult> {
+  try {
+    const url = `${baseUrl(apiUrl)}/instance/connectionState/${encodeURIComponent(
+      instanceName
+    )}`;
+    const res = await fetch(url, {
+      headers: { apikey: apiKey },
+      signal: AbortSignal.timeout(5000),
+    });
+    if (!res.ok) {
+      return { ok: false, error: `Evolution API error: ${res.status}` };
+    }
+    const data = await res.json();
+    const state = data?.instance?.state as string | undefined;
+    return { ok: state === 'open', state };
+  } catch (err) {
+    const message = err instanceof Error ? err.message : 'Unknown error';
+    return { ok: false, error: message };
+  }
+}

@@ -6,6 +6,7 @@ import {
   subscribeWabaToApp,
   verifyPhoneNumber,
 } from '@/lib/whatsapp/meta-api'
+import { probeEvolutionInstance } from '@/lib/whatsapp/evolution-api'
 import { encrypt, decrypt } from '@/lib/whatsapp/encryption'
 
 /**
@@ -87,7 +88,7 @@ export async function GET() {
 
     const { data: config, error: configError } = await supabase
       .from('whatsapp_config')
-      .select('phone_number_id, access_token, status')
+      .select('api_type, api_url, instance_name, phone_number_id, access_token, status')
       .eq('account_id', accountId)
       .maybeSingle()
 
@@ -129,6 +130,56 @@ export async function GET() {
       )
     }
 
+    // Evolution rows can't be health-checked through the Meta path below
+    // (it pings graph.facebook.com, which would reject a null
+    // phone_number_id and an Evolution apikey every time). Probe the
+    // instance directly instead.
+    if (config.api_type === 'evolution') {
+      if (!config.api_url || !config.instance_name) {
+        return NextResponse.json(
+          {
+            connected: false,
+            reason: 'evolution_misconfigured',
+            message: 'Missing Evolution server URL or instance name. Re-save the WhatsApp settings.',
+          },
+          { status: 200 }
+        )
+      }
+      const probe = await probeEvolutionInstance(config.api_url, config.instance_name, accessToken)
+
+      // Keep the stored status in sync so the badge on next page load
+      // (which trusts the column, not a live probe) doesn't go stale
+      // the moment the phone unlinks — or lags behind a fix.
+      const newStatus = probe.ok ? 'connected' : 'disconnected'
+      if (newStatus !== config.status) {
+        await supabase
+          .from('whatsapp_config')
+          .update({
+            status: newStatus,
+            connected_at: probe.ok ? new Date().toISOString() : null,
+          })
+          .eq('account_id', accountId)
+      }
+
+      if (probe.ok) {
+        return NextResponse.json({
+          connected: true,
+          api_type: 'evolution',
+          instance: { name: config.instance_name, state: probe.state },
+        })
+      }
+      return NextResponse.json(
+        {
+          connected: false,
+          reason: 'evolution_unreachable',
+          message: probe.state
+            ? `Instance state: ${probe.state} — scan the QR code in Evolution Manager to link the phone.`
+            : `Could not reach the Evolution server: ${probe.error ?? 'unknown error'}`,
+        },
+        { status: 200 }
+      )
+    }
+
     // Validate credentials against Meta
     try {
       const phoneInfo = await verifyPhoneNumber({
@@ -154,34 +205,6 @@ export async function GET() {
       { connected: false, reason: 'unknown', message: 'Internal server error' },
       { status: 500 }
     )
-  }
-}
-
-/**
- * Best-effort probe of an Evolution instance's connection state.
- * GET {apiUrl}/instance/connectionState/{instance} → { instance: { state } }.
- * `state === 'open'` means the phone is linked and messages will flow.
- * Any network/API failure returns false — we still save the row so the
- * user can fix the URL/instance and retry without re-entering the apikey.
- */
-async function probeEvolutionConnection(
-  apiUrl: string,
-  instanceName: string,
-  apiKey: string
-): Promise<boolean> {
-  try {
-    const url = `${apiUrl.replace(/\/+$/, '')}/instance/connectionState/${encodeURIComponent(
-      instanceName
-    )}`
-    const res = await fetch(url, {
-      headers: { apikey: apiKey },
-      signal: AbortSignal.timeout(5000),
-    })
-    if (!res.ok) return false
-    const data = await res.json()
-    return data?.instance?.state === 'open'
-  } catch {
-    return false
   }
 }
 
@@ -277,7 +300,7 @@ async function saveEvolutionConfig(
     )
   }
 
-  const connected = await probeEvolutionConnection(apiUrl, instanceName, apiKeyPlain)
+  const probe = await probeEvolutionInstance(apiUrl, instanceName, apiKeyPlain)
 
   const row = {
     api_type: 'evolution',
@@ -288,8 +311,8 @@ async function saveEvolutionConfig(
     phone_number_id: null,
     waba_id: null,
     verify_token: null,
-    status: connected ? 'connected' : 'disconnected',
-    connected_at: connected ? new Date().toISOString() : null,
+    status: probe.ok ? 'connected' : 'disconnected',
+    connected_at: probe.ok ? new Date().toISOString() : null,
     updated_at: new Date().toISOString(),
   }
 
@@ -322,7 +345,8 @@ async function saveEvolutionConfig(
     success: true,
     saved: true,
     api_type: 'evolution',
-    connected,
+    connected: probe.ok,
+    instance_state: probe.state,
   })
 }
 
