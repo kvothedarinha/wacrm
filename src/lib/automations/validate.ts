@@ -1,5 +1,7 @@
 import type { AutomationTriggerType } from '@/types'
 import { validateInteractivePayload } from '@/lib/whatsapp/interactive'
+import { supportFor } from '@/lib/whatsapp/transport/capabilities'
+import type { OutboundKind, TransportCapabilities } from '@/lib/whatsapp/transport/types'
 
 // ------------------------------------------------------------
 // Pre-flight config validation for automations about to be activated.
@@ -27,7 +29,29 @@ interface StepLike {
   branches?: { yes?: StepLike[]; no?: StepLike[] }
 }
 
-export function validateStepsForActivation(steps: StepLike[]): ValidationIssue[] {
+/**
+ * Map a step type to the outbound message kind it sends, for the
+ * transport-capability check. Returns null for step types that send
+ * nothing — no capability implication.
+ */
+function outboundKindForStep(stepType: string): OutboundKind | null {
+  switch (stepType) {
+    case 'send_message':
+      return 'text'
+    case 'send_buttons':
+    case 'send_list':
+      return 'interactive'
+    case 'send_template':
+      return 'template'
+    default:
+      return null
+  }
+}
+
+export function validateStepsForActivation(
+  steps: StepLike[],
+  opts?: { transport?: TransportCapabilities },
+): ValidationIssue[] {
   const issues: ValidationIssue[] = []
   if (!Array.isArray(steps) || steps.length === 0) {
     issues.push({
@@ -36,17 +60,39 @@ export function validateStepsForActivation(steps: StepLike[]): ValidationIssue[]
     })
     return issues
   }
-  walk(steps, '', issues)
+  walk(steps, '', issues, opts?.transport)
   return issues
 }
 
-function walk(steps: StepLike[], prefix: string, issues: ValidationIssue[]): void {
+function walk(
+  steps: StepLike[],
+  prefix: string,
+  issues: ValidationIssue[],
+  transport?: TransportCapabilities,
+): void {
   steps.forEach((s, i) => {
     const path = `${prefix}steps[${i}]`
     validateOne(s, path, issues)
+    if (transport) {
+      const kind = outboundKindForStep(s.step_type)
+      if (kind) {
+        const support = supportFor(transport, kind)
+        if (support === 'unsupported') {
+          issues.push({
+            path,
+            message: `This step would fail at runtime — ${kind} messages are not supported on the ${transport.label} transport. Replace it or switch transports in Settings.`,
+          })
+        } else if (support === 'degraded') {
+          issues.push({
+            path,
+            message: `This will be sent in a degraded form on the ${transport.label} transport.`,
+          })
+        }
+      }
+    }
     if (s.step_type === 'condition' && s.branches) {
-      if (s.branches.yes) walk(s.branches.yes, `${path}.yes.`, issues)
-      if (s.branches.no) walk(s.branches.no, `${path}.no.`, issues)
+      if (s.branches.yes) walk(s.branches.yes, `${path}.yes.`, issues, transport)
+      if (s.branches.no) walk(s.branches.no, `${path}.no.`, issues, transport)
     }
   })
 }

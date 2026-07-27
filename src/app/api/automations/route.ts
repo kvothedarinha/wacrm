@@ -8,6 +8,7 @@ import {
   validateStepsForActivation,
   validateTriggerForActivation,
 } from '@/lib/automations/validate'
+import { capabilitiesFor } from '@/lib/whatsapp/transport/capabilities'
 
 export async function GET() {
   const supabase = await createClient()
@@ -90,10 +91,21 @@ export async function POST(request: Request) {
   // (is_active=false) are allowed to be incomplete so users can save
   // progress mid-build.
   if (is_active) {
+    // api_type only — no secrets — just enough to know which message
+    // kinds this account's transport can actually send. Missing config
+    // skips the check rather than blocking activation on an unrelated
+    // setup step.
+    const { data: config } = await supabase
+      .from('whatsapp_config')
+      .select('api_type')
+      .eq('account_id', accountId)
+      .maybeSingle()
+
     const issues = [
       ...validateTriggerForActivation(effectiveTriggerType, effectiveTriggerConfig ?? {}),
       ...validateStepsForActivation(
         (effectiveSteps ?? []) as unknown as { step_type: string; step_config: Record<string, unknown> }[],
+        config ? { transport: capabilitiesFor(config.api_type) } : undefined,
       ),
     ]
     if (issues.length > 0) {
