@@ -10,7 +10,7 @@
 // fetch URL instead of failing with a clear, actionable error.
 // ============================================================
 
-import { SendMessageError } from '@/lib/whatsapp/send-message';
+import { SendMessageError } from '@/lib/whatsapp/send-message-error';
 import { createMetaTransport } from './meta';
 import { createEvolutionTransport } from './evolution';
 import type { WhatsAppTransport } from './types';
