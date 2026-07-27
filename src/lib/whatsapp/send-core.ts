@@ -1,0 +1,545 @@
+// ============================================================
+// sendOutboundMessage — the single outbound-send spine.
+//
+// Replaces four near-identical implementations that used to exist:
+// send-message.ts's inline logic, flows/meta-send.ts, and
+// automations/meta-send.ts (ai/auto-reply.ts called into the flows
+// one). Only send-message.ts knew about the Evolution transport; the
+// other two always called Meta directly with `config.phone_number_id`
+// — which is null on an Evolution account — so any Flow node or
+// Automation step that sent a message on an Evolution-configured
+// account failed with a confusing Meta API error instead of a clear
+// one, or (for send_buttons/send_list, which weren't try/caught) left
+// the flow run stuck `active` on the wrong node.
+//
+// All three callers now go through this function:
+//   - send-message.ts (`sendMessageToConversation`) — the dashboard
+//     inbox send route and the public /api/v1/messages endpoint.
+//     External contract frozen; see that file.
+//   - flows/send.ts (`engineSendText` / `engineSendMedia` /
+//     `engineSendInteractiveButtons` / `engineSendInteractiveList`)
+//   - automations/send.ts (`engineSendText` / `engineSendTemplate` /
+//     `engineSendInteractive`)
+//
+// Transport selection goes through `transportFromConfig()`
+// (transport/resolve.ts), and support for a given message kind is
+// checked via `supportFor()` — nobody branches on `api_type` directly
+// any more.
+// ============================================================
+
+import type { SupabaseClient } from '@supabase/supabase-js';
+
+import { decrypt, encrypt, isLegacyFormat } from '@/lib/whatsapp/encryption';
+import { supabaseAdmin } from '@/lib/flows/admin-client';
+import {
+  sanitizePhoneForMeta,
+  isValidE164,
+  phoneVariants,
+  isRecipientNotAllowedError,
+} from '@/lib/whatsapp/phone-utils';
+import {
+  validateInteractivePayload,
+  interactivePayloadPreviewText,
+  type InteractiveMessagePayload,
+} from '@/lib/whatsapp/interactive';
+import { isMessageTemplate } from '@/lib/whatsapp/template-row-guard';
+import { transportFromConfig } from '@/lib/whatsapp/transport/resolve';
+import { supportFor } from '@/lib/whatsapp/transport/capabilities';
+import type {
+  OutboundKind,
+  TransportId,
+  TransportSendResult,
+} from '@/lib/whatsapp/transport/types';
+import { SendMessageError } from '@/lib/whatsapp/send-message-error';
+import type { MessageTemplate } from '@/types';
+
+export { SendMessageError };
+
+export const MEDIA_KINDS = ['image', 'video', 'document', 'audio'] as const;
+export const VALID_MESSAGE_TYPES = [
+  'text',
+  'template',
+  'interactive',
+  ...MEDIA_KINDS,
+] as const;
+
+/**
+ * Validate the message-shape params (type, required content, caption
+ * cap) independently of any DB state, throwing `SendMessageError` on a
+ * bad payload. Exported so a caller can reject a malformed request
+ * *before* it finds-or-creates a contact/conversation — otherwise an
+ * invalid payload leaves an orphan empty conversation behind. The send
+ * core calls this too, so validation can't be skipped.
+ */
+export function validateSendMessageParams(params: {
+  messageType: string;
+  contentText?: string | null;
+  mediaUrl?: string | null;
+  templateName?: string | null;
+  interactivePayload?: InteractiveMessagePayload | null;
+}): void {
+  const { messageType, contentText, mediaUrl, templateName, interactivePayload } =
+    params;
+
+  if (!messageType) {
+    throw new SendMessageError('bad_request', 'message_type is required', 400);
+  }
+
+  const isMediaKind = (MEDIA_KINDS as readonly string[]).includes(messageType);
+
+  if (!(VALID_MESSAGE_TYPES as readonly string[]).includes(messageType)) {
+    throw new SendMessageError(
+      'bad_request',
+      `Unsupported message_type "${messageType}"`,
+      400
+    );
+  }
+
+  if (messageType === 'text' && !contentText) {
+    throw new SendMessageError(
+      'bad_request',
+      'content_text is required for text messages',
+      400
+    );
+  }
+
+  if (messageType === 'template' && !templateName) {
+    throw new SendMessageError(
+      'bad_request',
+      'template_name is required for template messages',
+      400
+    );
+  }
+
+  // Interactive: validate the full structured payload against Meta's
+  // limits up front so a bad payload 400s before we touch the network.
+  if (messageType === 'interactive') {
+    const result = validateInteractivePayload(interactivePayload);
+    if (!result.ok) {
+      throw new SendMessageError('bad_request', result.error, 400);
+    }
+  }
+
+  if (isMediaKind && !mediaUrl) {
+    throw new SendMessageError(
+      'bad_request',
+      `media_url is required for ${messageType} messages`,
+      400
+    );
+  }
+
+  // Meta caps media captions at 1024 chars (audio carries none).
+  // Evolution has no documented cap; we hold every transport to the
+  // same limit rather than letting behaviour vary by account.
+  if (
+    isMediaKind &&
+    messageType !== 'audio' &&
+    typeof contentText === 'string' &&
+    contentText.length > 1024
+  ) {
+    throw new SendMessageError(
+      'bad_request',
+      'Caption exceeds the 1024-character limit',
+      400
+    );
+  }
+}
+
+export interface OutboundMessage {
+  kind: (typeof VALID_MESSAGE_TYPES)[number];
+  /** Body text (text) or caption (media) or nothing (audio/template). */
+  text?: string | null;
+  mediaUrl?: string | null;
+  filename?: string | null;
+  templateName?: string | null;
+  templateLanguage?: string | null;
+  /** Legacy positional body params. */
+  templateParams?: string[];
+  /** Structured template params (header/body/buttons). */
+  templateMessageParams?: unknown;
+  interactivePayload?: InteractiveMessagePayload | null;
+}
+
+export type OutboundSenderType = 'agent' | 'bot';
+
+export interface SendOutboundInput {
+  /** RLS-scoped user client (dashboard) or service-role client
+   *  (engines, public API). Every query is account-scoped either way.
+   *  Defaults to supabaseAdmin(). */
+  db?: SupabaseClient;
+  accountId: string;
+  /** Every current caller already has a conversationId on hand — the
+   *  dashboard route resolves it from the UI, and both engines carry
+   *  it on the run/step context alongside contactId. Resolving contact
+   *  + config from conversationId (one joined query, scoped by
+   *  account_id) is what send-message.ts already did; this also
+   *  validates conversationId itself belongs to the account, which
+   *  the old engine senders — which only ever validated contactId —
+   *  did not. */
+  conversationId: string;
+  message: OutboundMessage;
+  senderType: OutboundSenderType;
+  /** Audit only — written to messages.sender_id when supplied. */
+  userId?: string | null;
+  /** Badges the row as an AI reply. Only ai/auto-reply.ts sets this. */
+  aiGenerated?: boolean;
+  /** Internal messages.id to quote. Resolved to a provider id and
+   *  validated to belong to this conversation. Ignored (with a warn)
+   *  when the transport lacks `quotedReply`. */
+  replyToMessageId?: string | null;
+  /** Default: senderType === 'agent'. A bot send must never pause the
+   *  run that produced it — that would kill the very run that's
+   *  sending. */
+  pauseActiveFlowRun?: boolean;
+  /** Default true — persist a working phone variant back to the contact. */
+  autoCorrectContactPhone?: boolean;
+}
+
+export interface SendOutboundResult {
+  /** The persisted messages.id. */
+  messageRowId: string;
+  /** Provider id, or null when the provider omitted it. */
+  providerMessageId: string | null;
+  transport: TransportId;
+  mode: 'native' | 'degraded';
+}
+
+export async function sendOutboundMessage(
+  input: SendOutboundInput
+): Promise<SendOutboundResult> {
+  const db = input.db ?? supabaseAdmin();
+  const {
+    accountId,
+    conversationId,
+    message,
+    senderType,
+    // `userId` is accepted (mirroring the pre-refactor engine senders,
+    // which declared but never read it either) as an audit field for
+    // when messages.sender_id starts being populated — not read here.
+    aiGenerated = false,
+    replyToMessageId = null,
+    pauseActiveFlowRun = senderType === 'agent',
+    autoCorrectContactPhone = true,
+  } = input;
+  const {
+    kind: messageType,
+    text: contentText,
+    mediaUrl,
+    filename,
+    templateName,
+    templateLanguage,
+    templateParams,
+    templateMessageParams,
+    interactivePayload,
+  } = message;
+
+  if (!conversationId) {
+    throw new SendMessageError('bad_request', 'conversation_id is required', 400);
+  }
+
+  validateSendMessageParams({
+    messageType,
+    contentText,
+    mediaUrl,
+    templateName,
+    interactivePayload,
+  });
+
+  const isMediaKind = (MEDIA_KINDS as readonly string[]).includes(messageType);
+
+  // Conversation + contact, account-scoped.
+  const { data: conversation, error: convError } = await db
+    .from('conversations')
+    .select('*, contact:contacts(*)')
+    .eq('id', conversationId)
+    .eq('account_id', accountId)
+    .single();
+
+  if (convError || !conversation) {
+    throw new SendMessageError('not_found', 'Conversation not found', 404);
+  }
+
+  const contact = conversation.contact;
+  if (!contact?.phone) {
+    throw new SendMessageError('bad_request', 'Contact phone number not found', 400);
+  }
+
+  const sanitizedPhone = sanitizePhoneForMeta(contact.phone);
+  if (!isValidE164(sanitizedPhone)) {
+    throw new SendMessageError('bad_request', 'Invalid phone number format', 400);
+  }
+
+  // WhatsApp config, account-scoped.
+  const { data: config, error: configError } = await db
+    .from('whatsapp_config')
+    .select('*')
+    .eq('account_id', accountId)
+    .single();
+
+  if (configError || !config) {
+    throw new SendMessageError(
+      'whatsapp_not_configured',
+      'WhatsApp not configured. Please set up your WhatsApp integration first.',
+      400
+    );
+  }
+
+  const accessToken = decrypt(config.access_token);
+
+  // Self-heal legacy CBC ciphertexts. Fire-and-forget; idempotent.
+  if (isLegacyFormat(config.access_token)) {
+    void db
+      .from('whatsapp_config')
+      .update({ access_token: encrypt(accessToken) })
+      .eq('id', config.id)
+      .then(({ error }: { error: { message: string } | null }) => {
+        if (error) {
+          console.warn('[send-core] access_token GCM upgrade failed:', error.message);
+        }
+      });
+  }
+
+  const transport = transportFromConfig(config, accessToken);
+
+  // Capability gate — before any network call and before the
+  // phone-variant loop. This is what replaces the two hardcoded
+  // `isEvolution` template/interactive rejections that used to live
+  // in send-message.ts, and it's the ONLY place this check happens —
+  // every caller (dashboard send, public API, Flows, Automations) now
+  // fails the same way instead of Flows/Automations reaching Meta with
+  // a null phone_number_id.
+  const support = supportFor(transport.capabilities, messageType as OutboundKind);
+  if (support === 'unsupported') {
+    console.warn(
+      `[send-core] rejected unsupported kind "${messageType}" for account ${accountId} on transport "${transport.capabilities.id}"`
+    );
+    throw new SendMessageError(
+      'unsupported_for_transport',
+      `${messageType} messages are not supported on the ${transport.capabilities.label} transport.`,
+      400
+    );
+  }
+  if (support === 'degraded') {
+    console.info(
+      `[send-core] sending "${messageType}" in degraded mode on transport "${transport.capabilities.id}"`
+    );
+  }
+
+  // Resolve the reply target to its provider message_id. The parent
+  // must belong to this same conversation — otherwise a caller could
+  // quote messages they can't see by guessing UUIDs. Skipped entirely
+  // on a transport without quotedReply support, but reply_to_message_id
+  // is still persisted below so the inbox renders the quote locally.
+  let quotedProviderId: string | undefined;
+  if (replyToMessageId && transport.capabilities.quotedReply) {
+    const { data: parent, error: parentError } = await db
+      .from('messages')
+      .select('message_id, conversation_id')
+      .eq('id', replyToMessageId)
+      .eq('conversation_id', conversationId)
+      .maybeSingle();
+
+    if (parentError || !parent) {
+      throw new SendMessageError(
+        'bad_request',
+        'reply_to_message_id not found in this conversation',
+        400
+      );
+    }
+    if (!parent.message_id) {
+      console.warn(
+        '[send-core] reply target has no provider message_id; sending without context'
+      );
+    } else {
+      quotedProviderId = parent.message_id;
+    }
+  }
+
+  // Template row (for header + button components). isMessageTemplate
+  // guards against a malformed local row crashing the send-builder.
+  let templateRow: MessageTemplate | null = null;
+  if (messageType === 'template' && templateName) {
+    const { data } = await db
+      .from('message_templates')
+      .select('*')
+      .eq('account_id', accountId)
+      .eq('name', templateName)
+      .eq('language', templateLanguage || 'en_US')
+      .maybeSingle();
+    if (data && !isMessageTemplate(data)) {
+      throw new SendMessageError(
+        'template_malformed',
+        'Template row is malformed locally — run "Sync from Meta" in Settings to repair it.',
+        500
+      );
+    }
+    templateRow = data ?? null;
+  }
+
+  const attempt = async (phone: string): Promise<TransportSendResult> => {
+    if (messageType === 'template') {
+      // Guaranteed to exist by the capability parity invariant
+      // (transport/capabilities.test.ts) whenever support !== 'unsupported'.
+      return transport.sendTemplate!({
+        to: phone,
+        templateName: templateName!,
+        language: templateLanguage || 'en_US',
+        template: templateRow ?? undefined,
+        messageParams: templateMessageParams ?? undefined,
+        params: templateParams || [],
+        quotedProviderId,
+      });
+    }
+    if (isMediaKind) {
+      return transport.sendMedia({
+        to: phone,
+        kind: messageType as 'image' | 'video' | 'document' | 'audio',
+        link: mediaUrl!,
+        caption: contentText || undefined,
+        filename: filename || undefined,
+        quotedProviderId,
+      });
+    }
+    if (messageType === 'interactive') {
+      return transport.sendInteractive!({
+        to: phone,
+        payload: interactivePayload!,
+        quotedProviderId,
+      });
+    }
+    return transport.sendText({
+      to: phone,
+      text: contentText!,
+      quotedProviderId,
+    });
+  };
+
+  // Retry across phone-number variants if the provider rejects with
+  // "recipient not in allowed list"; persist a working variant back to
+  // the contact so the next send goes straight through.
+  let sendResult: TransportSendResult | null = null;
+  let workingPhone = sanitizedPhone;
+  try {
+    const variants = phoneVariants(sanitizedPhone);
+    let lastError: unknown = null;
+
+    for (const variant of variants) {
+      try {
+        sendResult = await attempt(variant);
+        workingPhone = variant;
+        lastError = null;
+        break;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (!isRecipientNotAllowedError(msg)) {
+          throw err;
+        }
+        lastError = err;
+        console.warn(`[send-core] variant "${variant}" rejected, trying next…`);
+      }
+    }
+
+    if (lastError) throw lastError;
+  } catch (err) {
+    const message = err instanceof Error ? err.message : 'Unknown transport error';
+    console.error('[send-core] send failed for all variants:', message);
+    // Keep the historical 'meta_error' code for the Meta transport so
+    // no existing consumer of send-message.ts sees a changed code.
+    const code = transport.capabilities.id === 'meta' ? 'meta_error' : 'transport_error';
+    throw new SendMessageError(code, `${transport.capabilities.label} error: ${message}`, 502);
+  }
+
+  if (workingPhone !== sanitizedPhone && autoCorrectContactPhone) {
+    console.log(
+      `[send-core] Auto-corrected contact phone: ${sanitizedPhone} → ${workingPhone}`
+    );
+    await db.from('contacts').update({ phone: workingPhone }).eq('id', contact.id);
+  }
+
+  const providerMessageId = sendResult!.messageId;
+
+  // Persist the sent message. Field names MUST match the messages
+  // schema (see 001_initial_schema.sql). Interactive messages persist
+  // the body as content_text (so the conversation-list preview reads
+  // sensibly) plus the full structured payload so the thread can
+  // re-render the buttons/rows — including when a Phase-2 degrade
+  // renders it as text on the wire, so ordinal-reply resolution has
+  // something to look up against.
+  const interactiveBody = messageType === 'interactive' ? interactivePayload!.body : null;
+
+  const { data: messageRecord, error: msgError } = await db
+    .from('messages')
+    .insert({
+      conversation_id: conversationId,
+      sender_type: senderType,
+      content_type: messageType,
+      content_text: interactiveBody ?? contentText ?? null,
+      media_url: mediaUrl || null,
+      template_name: templateName || null,
+      interactive_payload: messageType === 'interactive' ? interactivePayload : null,
+      message_id: providerMessageId,
+      status: 'sent',
+      reply_to_message_id: replyToMessageId || null,
+      ai_generated: aiGenerated,
+    })
+    .select('id')
+    .single();
+
+  if (msgError) {
+    console.error('[send-core] error inserting sent message:', msgError);
+    throw new SendMessageError(
+      'db_error',
+      `Message sent but failed to save to DB: ${msgError.message}`,
+      500
+    );
+  }
+
+  const lastMessageText =
+    messageType === 'interactive'
+      ? interactivePayloadPreviewText(interactivePayload!)
+      : messageType === 'template'
+        ? `[template:${templateName}]`
+        : contentText?.trim() || `[${messageType}]`;
+
+  await db
+    .from('conversations')
+    .update({
+      last_message_text: lastMessageText,
+      last_message_at: new Date().toISOString(),
+      updated_at: new Date().toISOString(),
+    })
+    .eq('id', conversationId);
+
+  // Pause any active Flow run for this contact — the agent stepping in
+  // is the strongest "yield, human is here" signal. Best-effort. Only
+  // for agent sends: a bot send must never pause the run it's part of.
+  if (pauseActiveFlowRun) {
+    try {
+      const { error: pauseErr } = await supabaseAdmin()
+        .from('flow_runs')
+        .update({
+          status: 'paused_by_agent',
+          ended_at: new Date().toISOString(),
+          end_reason: 'agent_replied',
+        })
+        .eq('account_id', accountId)
+        .eq('contact_id', contact.id)
+        .eq('status', 'active');
+      if (pauseErr) {
+        console.error('[send-core] pause-on-agent-send failed:', pauseErr.message);
+      }
+    } catch (err) {
+      console.error(
+        '[send-core] pause-on-agent-send threw:',
+        err instanceof Error ? err.message : err
+      );
+    }
+  }
+
+  return {
+    messageRowId: messageRecord.id,
+    providerMessageId,
+    transport: transport.capabilities.id,
+    mode: sendResult!.mode,
+  };
+}
