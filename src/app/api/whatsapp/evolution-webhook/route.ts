@@ -11,11 +11,27 @@
 //      UNIQUE instance_name from migration 037),
 //   3. authenticates by comparing the presented `apikey` (header or
 //      body) against the instance apikey we stored (decrypted from the
-//      access_token column) in constant time,
+//      access_token column) in constant time — all of this SYNCHRONOUSLY,
+//      before any `after()` scheduling, so a bad key still gets an
+//      immediate 401 rather than being swallowed inside a deferred
+//      callback,
 //   4. reuses `resolveConversationByPhone` — the same find-or-create
 //      the public API and Meta webhook lean on — so a contact/conversation
 //      created here is indistinguishable from any other transport's,
-//   5. persists the inbound message and bumps the conversation.
+//   5. persists each inbound message, bumps the conversation, and calls
+//      `dispatchInboundSideEffects` (shared with the Meta webhook) so
+//      Flows, Automations, and the AI auto-reply actually run on
+//      Evolution inbound — previously this handler was a pure message
+//      logger and none of the three ever fired.
+//
+// Event processing runs inside `after()`, same as the Meta webhook and
+// for the same reason: on Vercel, a detached (non-awaited) promise can
+// be frozen the moment the response is sent, silently dropping some of
+// its DB writes. `after()` keeps the function alive until the callback
+// resolves. This does mean the response can no longer report an
+// accurate `processed` count — it acks with how many events were
+// *accepted* for processing, not how many completed, matching the
+// Meta webhook's `{ status: 'received' }` contract.
 //
 // Scope (matches the Phase-1 send transport): text + media metadata.
 // Media *bytes* live on the Evolution server and need a separate
@@ -24,12 +40,17 @@
 // ============================================================
 
 import { timingSafeEqual } from 'crypto';
+import { after } from 'next/server';
 
 import { supabaseAdmin } from '@/lib/flows/admin-client';
 import { decrypt } from '@/lib/whatsapp/encryption';
 import { resolveConversationByPhone } from '@/lib/whatsapp/resolve-conversation';
+import { dispatchInboundSideEffects } from '@/lib/whatsapp/inbound-dispatch';
+import { dispatchWebhookEvent } from '@/lib/webhooks/deliver';
 
 export const runtime = 'nodejs';
+// See file header — event processing runs inside after().
+export const maxDuration = 60;
 
 // Content types the messages.content_type CHECK constraint allows
 // (001 → widened in 010). Anything else maps to 'text'.
@@ -158,7 +179,7 @@ export async function POST(request: Request) {
   // Route to the owning config by instance name (UNIQUE — migration 037).
   const { data: config, error: configError } = await supabaseAdmin()
     .from('whatsapp_config')
-    .select('id, account_id, access_token, api_type, instance_name')
+    .select('id, account_id, user_id, access_token, api_type, instance_name')
     .eq('instance_name', instanceName)
     .eq('api_type', 'evolution')
     .maybeSingle();
@@ -184,9 +205,25 @@ export async function POST(request: Request) {
   }
 
   const accountId = config.account_id as string;
+  const configOwnerUserId = config.user_id as string;
   const events = Array.isArray(body.data) ? body.data : body.data ? [body.data] : [];
 
-  let processed = 0;
+  after(async () => {
+    try {
+      await processEvolutionEvents(events, accountId, configOwnerUserId);
+    } catch (error) {
+      console.error('[evolution-webhook] processing failed:', error);
+    }
+  });
+
+  return Response.json({ ok: true, accepted: events.length });
+}
+
+async function processEvolutionEvents(
+  events: EvolutionMessageData[],
+  accountId: string,
+  configOwnerUserId: string
+): Promise<void> {
   for (const evt of events) {
     const key = evt.key ?? {};
     // Skip our own outbound echoes and non-user JIDs (groups, broadcast).
@@ -208,6 +245,16 @@ export async function POST(request: Request) {
         err instanceof Error ? err.message : err
       );
       continue;
+    }
+
+    // Emit conversation.created as soon as the thread is opened — same
+    // event the Meta webhook fires, so a subscriber sees an identical
+    // shape regardless of transport.
+    if (resolved.conversationCreated) {
+      await dispatchWebhookEvent(supabaseAdmin(), accountId, 'conversation.created', {
+        conversation_id: resolved.conversationId,
+        contact_id: resolved.contactId,
+      });
     }
 
     // Dedupe: Evolution can redeliver. Skip if we already stored this id.
@@ -233,19 +280,34 @@ export async function POST(request: Request) {
         ? new Date(tsSeconds * 1000).toISOString()
         : new Date().toISOString();
 
-    const { error: msgError } = await supabaseAdmin().from('messages').insert({
-      conversation_id: resolved.conversationId,
-      sender_type: 'customer',
-      content_type: safeType,
-      content_text: contentText,
-      media_url: null,
-      message_id: key.id || null,
-      status: 'delivered',
-      created_at: createdAt,
-    });
+    // Determine whether this is the contact's very first inbound message
+    // BEFORE we insert, so the count is accurate — same convention the
+    // Meta webhook uses. Drives first_inbound_message (automations) and
+    // the Flows engine's first_inbound_message trigger.
+    const { count: priorCustomerMsgCount } = await supabaseAdmin()
+      .from('messages')
+      .select('id', { count: 'exact', head: true })
+      .eq('conversation_id', resolved.conversationId)
+      .eq('sender_type', 'customer');
+    const isFirstInboundMessage = (priorCustomerMsgCount ?? 0) === 0;
 
-    if (msgError) {
-      console.error('[evolution-webhook] insert message failed:', msgError.message);
+    const { data: insertedMessage, error: msgError } = await supabaseAdmin()
+      .from('messages')
+      .insert({
+        conversation_id: resolved.conversationId,
+        sender_type: 'customer',
+        content_type: safeType,
+        content_text: contentText,
+        media_url: null,
+        message_id: key.id || null,
+        status: 'delivered',
+        created_at: createdAt,
+      })
+      .select('id')
+      .single();
+
+    if (msgError || !insertedMessage) {
+      console.error('[evolution-webhook] insert message failed:', msgError?.message);
       continue;
     }
 
@@ -267,8 +329,32 @@ export async function POST(request: Request) {
       })
       .eq('id', resolved.conversationId);
 
-    processed += 1;
+    // Flows, Automations, AI auto-reply, and the public message.received
+    // webhook — the exact same dispatch the Meta webhook uses. This is
+    // the fix: previously nothing downstream of the insert ran for an
+    // Evolution account, so no flow ever advanced, no automation fired
+    // on inbound, and the AI never replied.
+    await dispatchInboundSideEffects({
+      db: supabaseAdmin(),
+      accountId,
+      configOwnerUserId,
+      contactId: resolved.contactId,
+      conversationId: resolved.conversationId,
+      contactWasCreated: resolved.contactCreated,
+      isFirstInboundMessage,
+      message: {
+        rowId: insertedMessage.id,
+        // Evolution can omit key.id on some builds; the shared dispatch
+        // treats a null provider id as "no id to correlate against" and
+        // falls back to a row-based idempotency key.
+        providerMessageId: key.id || null,
+        contentType: safeType,
+        contentText,
+        // Ordinal-reply resolution (Phase 2) will populate this; native
+        // interactive replies don't exist on this transport (see
+        // evolution-api.ts's file header).
+        interactiveReplyId: null,
+      },
+    });
   }
-
-  return Response.json({ ok: true, processed });
 }
