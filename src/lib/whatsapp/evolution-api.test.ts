@@ -81,11 +81,11 @@ describe("sendEvolutionText", () => {
     ).rejects.toThrow(/Evolution API error: 404: instance not found/);
   });
 
-  it("returns an empty messageId when the server omits key.id", async () => {
+  it("returns a null messageId when the server omits key.id", async () => {
     vi.stubGlobal("fetch", okFetch({ status: "PENDING" }));
 
     const result = await sendEvolutionText({ ...BASE_ARGS, text: "hi" });
-    expect(result.messageId).toBe("");
+    expect(result.messageId).toBeNull();
   });
 });
 

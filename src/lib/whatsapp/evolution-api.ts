@@ -21,8 +21,9 @@
 // ============================================================
 
 export interface EvolutionSendResult {
-  /** The WhatsApp message id (`key.id`) Evolution echoes back. */
-  messageId: string;
+  /** The WhatsApp message id (`key.id`) Evolution echoes back, or
+   *  `null` when the server build omits it on success. */
+  messageId: string | null;
 }
 
 export interface EvolutionBaseArgs {
@@ -69,11 +70,12 @@ async function throwEvolutionError(
 
 /**
  * Extract the message id from an Evolution send response. v2 returns
- * `{ key: { id, remoteJid, fromMe }, ... }`; we tolerate a missing id
- * (some server builds omit it on success) by falling back to an empty
- * string so the caller can still persist the row.
+ * `{ key: { id, remoteJid, fromMe }, ... }`; some server builds omit
+ * it on success, in which case we return `null` (never `''` — the
+ * send core and flow engine treat `null` as "no provider id to
+ * correlate against" rather than a valid, empty one).
  */
-function extractMessageId(data: unknown): string {
+function extractMessageId(data: unknown): string | null {
   if (
     data &&
     typeof data === 'object' &&
@@ -85,7 +87,8 @@ function extractMessageId(data: unknown): string {
   ) {
     return (data.key as { id: string }).id;
   }
-  return '';
+  console.warn('[evolution] send response omitted key.id; message will persist without a provider id');
+  return null;
 }
 
 /**
