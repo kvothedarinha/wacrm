@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   sendEvolutionText,
   sendEvolutionMedia,
+  probeEvolutionInstance,
 } from "./evolution-api";
 
 const BASE_ARGS = {
@@ -151,5 +152,73 @@ describe("sendEvolutionMedia", () => {
     await expect(
       sendEvolutionMedia({ ...BASE_ARGS, kind: "image", link: "" }),
     ).rejects.toThrow(/requires a link/);
+  });
+});
+
+describe("probeEvolutionInstance", () => {
+  afterEach(() => vi.unstubAllGlobals());
+
+  it("reports ok:true when the instance state is 'open'", async () => {
+    const fetchMock = okFetch({ instance: { state: "open" } });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const result = await probeEvolutionInstance(
+      "http://localhost:8080",
+      "pablo_crm",
+      "secret-apikey",
+    );
+
+    expect(result).toEqual({ ok: true, state: "open" });
+    const [url, init] = fetchMock.mock.calls[0];
+    expect(url).toBe(
+      "http://localhost:8080/instance/connectionState/pablo_crm",
+    );
+    expect(headersOf(init).apikey).toBe("secret-apikey");
+  });
+
+  it("reports ok:false with the raw state when not linked yet", async () => {
+    vi.stubGlobal("fetch", okFetch({ instance: { state: "connecting" } }));
+
+    const result = await probeEvolutionInstance(
+      "http://localhost:8080",
+      "pablo_crm",
+      "secret-apikey",
+    );
+
+    expect(result).toEqual({ ok: false, state: "connecting" });
+  });
+
+  it("reports ok:false with an error on a non-2xx response", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => new Response("not found", { status: 404 })),
+    );
+
+    const result = await probeEvolutionInstance(
+      "http://localhost:8080",
+      "pablo_crm",
+      "secret-apikey",
+    );
+
+    expect(result.ok).toBe(false);
+    expect(result.state).toBeUndefined();
+    expect(result.error).toMatch(/404/);
+  });
+
+  it("reports ok:false with an error when the fetch throws (network/timeout)", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => {
+        throw new Error("timeout");
+      }),
+    );
+
+    const result = await probeEvolutionInstance(
+      "http://localhost:8080",
+      "pablo_crm",
+      "secret-apikey",
+    );
+
+    expect(result).toEqual({ ok: false, error: "timeout" });
   });
 });

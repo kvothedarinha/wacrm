@@ -148,17 +148,10 @@ export function WhatsAppConfig() {
       // Clear any stale probe result when reloading the row.
       setRegistrationProbe(null);
 
-      // Evolution rows can't be health-checked through the Meta GET path
-      // (it pings graph.facebook.com with a null phone_number_id). Trust
-      // the stored status, set at save time by the connection-state probe.
-      if (data && data.api_type === 'evolution') {
-        setConnectionStatus(
-          data.status === 'connected' ? 'connected' : 'disconnected'
-        );
-        setResetReason(null);
-        setStatusMessage('');
-      } else if (data) {
-        // Then verify health via the API (decrypts token + pings Meta)
+      if (data) {
+        // Verify health via the API — it branches on api_type itself
+        // (decrypt + probe the Evolution instance, or decrypt + ping
+        // Meta), so this call is transport-agnostic from here.
         try {
           const res = await fetch('/api/whatsapp/config', { method: 'GET' });
           const payload = await res.json();
