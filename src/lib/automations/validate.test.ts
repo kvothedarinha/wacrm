@@ -3,6 +3,7 @@ import {
   validateStepsForActivation,
   validateTriggerForActivation,
 } from "./validate";
+import { capabilitiesFor } from "@/lib/whatsapp/transport/capabilities";
 
 describe("validateStepsForActivation", () => {
   it("rejects empty or missing step lists", () => {
@@ -284,5 +285,31 @@ describe("validateTriggerForActivation", () => {
 
   it("does not flag unknown trigger types (handled elsewhere)", () => {
     expect(validateTriggerForActivation("some_future_trigger", {})).toEqual([]);
+  });
+});
+
+describe("validateStepsForActivation — transport capability (opt-in)", () => {
+  const steps = [
+    { step_type: "send_message", step_config: { text: "hi" } },
+    { step_type: "send_template", step_config: { template_name: "welcome" } },
+    {
+      step_type: "send_buttons",
+      step_config: { kind: "buttons", body: "Pick one", buttons: [{ id: "yes", title: "Yes" }] },
+    },
+  ];
+
+  it("omitting opts produces byte-identical output to no opts at all", () => {
+    expect(validateStepsForActivation(steps, {})).toEqual(validateStepsForActivation(steps));
+  });
+
+  it("flags send_template and send_buttons as errors on Evolution, but not send_message", () => {
+    const issues = validateStepsForActivation(steps, { transport: capabilitiesFor("evolution") });
+    expect(issues.map((i) => i.path)).toEqual(["steps[1]", "steps[2]"]);
+    expect(issues[0].message).toMatch(/not supported/);
+  });
+
+  it("raises no transport issue on Meta, which supports every kind natively", () => {
+    const issues = validateStepsForActivation(steps, { transport: capabilitiesFor("meta") });
+    expect(issues).toEqual([]);
   });
 });

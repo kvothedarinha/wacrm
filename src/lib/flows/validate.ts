@@ -24,6 +24,11 @@
  */
 
 import { INTERACTIVE_LIMITS } from "@/lib/whatsapp/meta-api";
+import { supportFor } from "@/lib/whatsapp/transport/capabilities";
+import type {
+  OutboundKind,
+  TransportCapabilities,
+} from "@/lib/whatsapp/transport/types";
 
 export interface ValidationIssue {
   severity: "error" | "warning";
@@ -48,9 +53,35 @@ interface NodeInput {
   config: Record<string, unknown>;
 }
 
+/**
+ * Map a node type to the outbound message kind it sends, for the
+ * transport-capability check below. Returns null for node types that
+ * send nothing (start, condition, set_tag, handoff, end) — they have
+ * no capability implication.
+ */
+function outboundKindForNode(node: NodeInput): OutboundKind | null {
+  switch (node.node_type) {
+    case "send_message":
+    case "collect_input":
+      return "text";
+    case "send_media": {
+      const kind = (node.config as { media_type?: string }).media_type;
+      return kind === "image" || kind === "video" || kind === "document" || kind === "audio"
+        ? kind
+        : null;
+    }
+    case "send_buttons":
+    case "send_list":
+      return "interactive";
+    default:
+      return null;
+  }
+}
+
 export function validateFlowForActivation(
   flow: FlowInput,
   nodes: NodeInput[],
+  opts?: { transport?: TransportCapabilities },
 ): ValidationIssue[] {
   const issues: ValidationIssue[] = [];
 
@@ -127,6 +158,40 @@ export function validateFlowForActivation(
           scope: "node",
           node_key: n.node_key,
           message: `Node "${n.node_key}" is unreachable from the entry node.`,
+        });
+      }
+    }
+  }
+
+  // Transport capability check — opt-in via `opts.transport`. Omitted
+  // entirely, this function's output is byte-identical to before this
+  // check existed (no new issues, no changed order) — every existing
+  // caller and test keeps working unchanged. When the account's
+  // transport is known (the activation route resolves it from
+  // whatsapp_config.api_type), a node whose kind that transport can't
+  // send is flagged HERE, at authoring time, instead of failing on the
+  // first customer who reaches it at runtime (where the send core's
+  // capability gate is the real, unbypassable enforcement — this is
+  // purely an earlier, friendlier warning of the same rule).
+  if (opts?.transport) {
+    const transport = opts.transport;
+    for (const n of nodes) {
+      const kind = outboundKindForNode(n);
+      if (!kind) continue;
+      const support = supportFor(transport, kind);
+      if (support === "unsupported") {
+        issues.push({
+          severity: "error",
+          scope: "node",
+          node_key: n.node_key,
+          message: `This node would fail at runtime — ${kind} messages are not supported on the ${transport.label} transport. Replace it or switch transports in Settings.`,
+        });
+      } else if (support === "degraded") {
+        issues.push({
+          severity: "warning",
+          scope: "node",
+          node_key: n.node_key,
+          message: `This will be sent in a degraded form on the ${transport.label} transport.`,
         });
       }
     }

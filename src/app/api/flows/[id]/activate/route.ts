@@ -3,6 +3,7 @@ import { createClient } from '@/lib/supabase/server'
 import { requireRole, toErrorResponse } from '@/lib/auth/account'
 import { supabaseAdmin } from '@/lib/flows/admin-client'
 import { validateFlowForActivation } from '@/lib/flows/validate'
+import { capabilitiesFor } from '@/lib/whatsapp/transport/capabilities'
 
 /**
  * POST /api/flows/[id]/activate
@@ -70,7 +71,7 @@ export async function POST(
     const [{ data: flow }, { data: nodes }] = await Promise.all([
       admin
         .from('flows')
-        .select('name, trigger_type, trigger_config, entry_node_id')
+        .select('account_id, name, trigger_type, trigger_config, entry_node_id')
         .eq('id', id)
         .maybeSingle(),
       admin
@@ -81,6 +82,17 @@ export async function POST(
     if (!flow) {
       return NextResponse.json({ error: 'Not found' }, { status: 404 })
     }
+
+    // api_type only — no secrets — just enough to know which message
+    // kinds this account's transport can actually send. Missing config
+    // (no WhatsApp connected yet) skips the check entirely rather than
+    // blocking activation on an unrelated setup step.
+    const { data: config } = await admin
+      .from('whatsapp_config')
+      .select('api_type')
+      .eq('account_id', flow.account_id)
+      .maybeSingle()
+
     const issues = validateFlowForActivation(
       flow as {
         name: string
@@ -93,6 +105,7 @@ export async function POST(
         node_type: string
         config: Record<string, unknown>
       }>,
+      config ? { transport: capabilitiesFor(config.api_type) } : undefined,
     )
     const blockers = issues.filter((i) => i.severity === 'error')
     if (blockers.length > 0) {

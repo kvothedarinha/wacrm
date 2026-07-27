@@ -1,5 +1,6 @@
 import { describe, it, expect } from "vitest";
 import { validateFlowForActivation, reachableFromEntry } from "./validate";
+import { capabilitiesFor } from "@/lib/whatsapp/transport/capabilities";
 
 const validFlow = {
   name: "Welcome",
@@ -545,5 +546,54 @@ describe("reachableFromEntry", () => {
     ];
     const set = reachableFromEntry("a", nodes);
     expect(set).toEqual(new Set(["a", "b"]));
+  });
+});
+
+describe("validateFlowForActivation — transport capability (opt-in)", () => {
+  it("omitting opts.transport produces byte-identical output to no opts at all", () => {
+    expect(validateFlowForActivation(validFlow, validNodes, {})).toEqual(
+      validateFlowForActivation(validFlow, validNodes),
+    );
+  });
+
+  it("flags a send_buttons node as an error on the Evolution transport", () => {
+    const issues = validateFlowForActivation(validFlow, validNodes, {
+      transport: capabilitiesFor("evolution"),
+    });
+    const nodeIssue = issues.find((i) => i.node_key === "menu");
+    expect(nodeIssue).toMatchObject({
+      severity: "error",
+      message: expect.stringContaining("not supported"),
+    });
+  });
+
+  it("raises no transport issue on the Meta transport, which supports every kind natively", () => {
+    const issues = validateFlowForActivation(validFlow, validNodes, {
+      transport: capabilitiesFor("meta"),
+    });
+    expect(issues.filter((i) => i.node_key === "menu")).toEqual([]);
+  });
+
+  it("does not flag send_message/send_media/collect_input nodes on Evolution (text + media are native)", () => {
+    const nodes = [
+      { node_key: "start", node_type: "start", config: { next_node_key: "m" } },
+      {
+        node_key: "m",
+        node_type: "send_message",
+        config: { text: "oi", next_node_key: "media" },
+      },
+      {
+        node_key: "media",
+        node_type: "send_media",
+        config: { media_type: "image", media_url: "https://x/y.jpg", next_node_key: "end" },
+      },
+      { node_key: "end", node_type: "end", config: {} },
+    ];
+    const issues = validateFlowForActivation(
+      { ...validFlow, entry_node_id: "start" },
+      nodes,
+      { transport: capabilitiesFor("evolution") },
+    );
+    expect(issues).toEqual([]);
   });
 });
