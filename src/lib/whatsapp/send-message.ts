@@ -336,7 +336,20 @@ export async function sendMessageToConversation(
 
   const isEvolution = config.api_type === 'evolution';
 
-  const attempt = async (phone: string): Promise<string> => {
+  // Evolution rows can't produce a working transport without both of
+  // these — a malformed row (possible today: migration 037 added no
+  // CHECK tying api_type to its required columns) would otherwise
+  // build a garbage fetch URL instead of failing clearly. Checked once
+  // up front rather than per phone-variant attempt.
+  if (isEvolution && (!config.api_url || !config.instance_name)) {
+    throw new SendMessageError(
+      'whatsapp_config_invalid',
+      'This account is configured for the Evolution (unofficial) transport but is missing its server URL or instance name. Re-save the WhatsApp settings.',
+      500
+    );
+  }
+
+  const attempt = async (phone: string): Promise<string | null> => {
     // Evolution (unofficial WhatsApp Web) transport. Templates and
     // interactive messages are Meta-Cloud concepts with no reliable
     // Evolution equivalent — reject them clearly instead of silently
@@ -444,7 +457,7 @@ export async function sendMessageToConversation(
   // Send via Meta — retry across phone-number variants if Meta rejects
   // with "recipient not in allowed list"; persist a working variant
   // back to the contact so the next send goes straight through.
-  let waMessageId = '';
+  let waMessageId: string | null = null;
   let workingPhone = sanitizedPhone;
   try {
     const variants = phoneVariants(sanitizedPhone);
@@ -558,5 +571,8 @@ export async function sendMessageToConversation(
     );
   }
 
-  return { messageId: messageRecord.id, whatsappMessageId: waMessageId };
+  // Public contract is `whatsappMessageId: string` — coerce the rare
+  // "provider omitted the id" case to '' rather than widening every
+  // caller of this API to handle null.
+  return { messageId: messageRecord.id, whatsappMessageId: waMessageId ?? '' };
 }
